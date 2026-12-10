@@ -287,6 +287,49 @@ __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long lo
     hist[c * 3 + 2] = seq[2];
 }
 
+// Batch multi-slot cross-layer GDN commit: blockIdx.z / blockIdx.y encodes (layer * grp.n + gi).
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_groups_kernel(
+    GdnGroups grp, long long state_stride,
+    const float* __restrict__ hbuf0, long long h_stride, int C,
+    const float* __restrict__ gate0, const float* __restrict__ beta0, long long gb_stride,
+    int h_k, int h_v) {
+    const int gi = (int) (blockIdx.z % (unsigned) grp.n);
+    const long long layer = (long long) (blockIdx.z / (unsigned) grp.n);
+    const int n = *grp.keep[gi];
+    if (n <= 0) return;
+    const int f = grp.first[gi];
+    gdn_step_commit_body(
+        grp.state[gi] + layer * state_stride,
+        hbuf0 + layer * h_stride + (size_t) f * C,
+        C,
+        gate0 + layer * gb_stride + (size_t) f * h_v,
+        beta0 + layer * gb_stride + (size_t) f * h_v,
+        h_k, h_v, n);
+}
+
+__global__ void gdn_conv_commit_layers_groups_kernel(
+    GdnGroups grp, long long state_stride, long long conv_off,
+    const float* __restrict__ qkv0, long long qkv_stride, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int gi = (int) (blockIdx.y % (unsigned) grp.n);
+    const long long layer = (long long) (blockIdx.y / (unsigned) grp.n);
+    const int n = *grp.keep[gi];
+    if (n <= 0) return;
+    const int f = grp.first[gi];
+    float* hist = grp.state[gi] + layer * state_stride + conv_off;
+    const float* qkv = qkv0 + layer * qkv_stride + (size_t) f * C;
+    float seq[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int src = n + j;
+        seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+    }
+    hist[c * 3] = seq[0];
+    hist[c * 3 + 1] = seq[1];
+    hist[c * 3 + 2] = seq[2];
+}
+
 __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                                                      const float* __restrict__ gate, const float* __restrict__ beta,
                                                      int h_k, int h_v, int n) {
@@ -1277,6 +1320,31 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
         n_keep);
     check("gdn_commit_layers");
+    return true;
+}
+
+bool gdn_commit_layers_groups(const GdnGroups& groups, int64_t state_stride, int64_t conv_off,
+                              const float* qkv, int64_t qkv_stride, const float* h, int64_t h_stride,
+                              const float* gate, const float* beta, int64_t gb_stride,
+                              int conv_channels, int h_k, int h_v, int n_layers, void* stream) {
+    static const bool enabled = [] {
+        const char* e = std::getenv("STRATA_GDN_COMMIT_GROUPS");
+        const char* dbg = std::getenv("STRATA_DBG_GDN");
+        return !(e && e[0] == '0') && !(dbg && dbg[0] == '1');
+    }();
+    if (!enabled || groups.n < 1 || groups.n > 8 || n_layers <= 0 || (int64_t) n_layers * groups.n > 65535 ||
+        !qkv || !h || !gate || !beta || h_v <= 0 || h_k <= 0 || h_v % h_k != 0)
+        return false;
+    for (int i = 0; i < groups.n; ++i)
+        if (!groups.state[i] || !groups.keep[i] || groups.ntok[i] < 1) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    const unsigned nz = (unsigned) (n_layers * groups.n);
+    gdn_conv_commit_layers_groups_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), nz), 256, 0, st>>>(
+        groups, (long long) state_stride, (long long) conv_off, qkv, (long long) qkv_stride, conv_channels);
+    gdn_step_commit_layers_groups_kernel<<<dim3((unsigned) h_v, 4u, nz), dim3(32, RG), 0, st>>>(
+        groups, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+        h_k, h_v);
+    check("gdn_commit_layers_groups");
     return true;
 }
 

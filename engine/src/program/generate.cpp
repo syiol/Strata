@@ -5823,12 +5823,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: PCIe probe failed -> pcie_frac default %.2f\n", base);
         }
         const char* dh_env = std::getenv("STRATA_VERIFY_DEVICE_HITS");
+        const char* bdh_env = std::getenv("STRATA_BATCH_DEVICE_HITS");
+        const bool batch_dh = bdh_env != nullptr && bdh_env[0] != '\0' && bdh_env[0] != '0';
+        const bool batch_ok = o.batch <= 0 || (batch_dh && (!o.adapt_async || adapt_evict_sync()));
         if (dh_env != nullptr && std::atoi(dh_env) != 0 && !pf_old && native_pack && o.layer_split.empty() &&
-            o.batch <= 0 && o.peer_device < 0) {
+            batch_ok && o.peer_device < 0) {
             o.pcie_frac = 0.0;
             o.pcie_frac_auto = false;
             std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
-                                 "(on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n");
+                                 "(on-device VRAM hit planning%s; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n",
+                         (o.batch > 0 && batch_dh) ? " + STRATA_BATCH_DEVICE_HITS=1" : "");
         }
     }
     // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
@@ -15596,11 +15600,21 @@ int main(int argc, char** argv) {
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
-        if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
+        const char* bdh_srv = std::getenv("STRATA_BATCH_DEVICE_HITS");
+        const bool batch_dh_srv = bdh_srv != nullptr && bdh_srv[0] != '\0' && bdh_srv[0] != '0';
+        const char* dev_hits_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
+                                 : multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device"
+                                 : remote_opt || drive.d.remote_count > 0 ? "helper GPUs"
+                                 : (o.adapt_async && !(batch_dh_srv && adapt_evict_sync())) ? "--adapt-async"
+                                 : o.pipeline_windows > 0 ? "--pipeline-windows"
+                                 : (o.batch > 0 && !batch_dh_srv) ? "--batch"
+                                 : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
+        if (dev_hits_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
-                std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
-                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+                std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1%s: planning VRAM expert hits on-device "
+                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n",
+                             batch_dh_srv ? " + STRATA_BATCH_DEVICE_HITS=1" : "");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -17836,7 +17850,24 @@ int main(int argc, char** argv) {
                     ++kp;
                 keep[b] = kp;
             }
-            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
+            static const bool batch_mtp_overlap_env = [] {
+                const char* v = std::getenv("STRATA_BATCH_MTP_OVERLAP");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            const bool overlap_commit_mtp = batch_mtp && !batch_df2 && stages.empty() && batch_mtp_overlap_env;
+            struct CommitWaitGuard {
+                strata::core::Verifier* v = nullptr;
+                ~CommitWaitGuard() {
+                    if (v) { std::string dummy; (void) v->commit_slot_prefixes_wait(dummy); }
+                }
+            } commit_guard;
+            if (overlap_commit_mtp) {
+                if (!ver.commit_slot_prefixes_launch(keep.data(), err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+                commit_guard.v = &ver;
+            } else if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
@@ -17975,8 +18006,8 @@ int main(int argc, char** argv) {
             }
 #endif
             if (try_fused_mtp) {
-                // Flush BT/BDONE tokens immediately so clients receive them before MTP drafting finishes.
-                std::fflush(stdout);
+                // Only flush stdout early when commit is already synchronized; with overlap, flush after commit wait succeeds.
+                if (commit_guard.v == nullptr) std::fflush(stdout);
                 if (!pending_mtp.empty()) {
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     std::vector<strata::core::MtpDrafter::BatchSlotDraft> items(pending_mtp.size());
@@ -18018,7 +18049,18 @@ int main(int argc, char** argv) {
             } else {
                 std::fflush(stdout);
             }
-            bt_emit += msd(w2, Clock::now());
+            const Clock::time_point w3 = Clock::now();
+            bt_emit += msd(w2, w3);
+            if (commit_guard.v != nullptr) {
+                commit_guard.v = nullptr;
+                if (!ver.commit_slot_prefixes_wait(err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    std::fflush(stdout);
+                    return false;
+                }
+                bt_commit += msd(w3, Clock::now());
+                std::fflush(stdout);
+            }
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
                 adapt_run.th.join();

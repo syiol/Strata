@@ -1736,7 +1736,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
     // the same as without them.
-    const bool dev_hits = !batch_rec_ && device_hits_active();
+    static const bool batch_dev_hits = [] {
+        const char* e = std::getenv("STRATA_BATCH_DEVICE_HITS");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    const bool dev_hits = (!batch_rec_ || batch_dev_hits) && device_hits_active();
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -5074,7 +5078,11 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.device_hits_only = !last_batch_ && device_hits_active();
+    static const bool batch_dev_hits = [] {
+        const char* e = std::getenv("STRATA_BATCH_DEVICE_HITS");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    sink_.device_hits_only = (!last_batch_ || batch_dev_hits) && device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
@@ -5466,9 +5474,54 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        // Cross-layer multi-slot GDN commit: fuse all (n_gdn x n_groups) conv+step commits into 2 launches.
+        bool gdn_all_batched = false;
+        {
+            int64_t n_gdn = 0;
+            bool norms_ok = true;   // preserve per-layer ssm_norm.weight validation
+            for (int64_t l = lb_; l < le_ && norms_ok; ++l)
+                if (!is_qsa_layer(g, l)) {
+                    ++n_gdn;
+                    norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
+                }
+            if (!norms_ok) {
+                ok = false;
+            } else if (n_gdn > 0) {
+                const int64_t gdn0 = gdn_index;
+                strata::kernels::GdnGroups gg_all{};
+                int seen_slots[8] = {};
+                bool fits = true;
+                for (int t = 0; t < S;) {
+                    const int first = t;
+                    const int slot = rows[first];
+                    while (t < S && rows[t] == slot) ++t;
+                    if (gg_all.n >= 8) { fits = false; break; }
+                    for (int prev = 0; prev < gg_all.n; ++prev)
+                        if (seen_slots[prev] == slot) { fits = false; break; }
+                    if (!fits) break;
+                    seen_slots[gg_all.n] = slot;
+                    SessionState& sx = *slots_[(size_t) slot];
+                    gg_all.state[gg_all.n] = sx.gdn_state + (size_t) (gdn0 - sx.gdn_ord0) * gdn_floats;
+                    gg_all.keep[gg_all.n] = commitb_ + (size_t) slot * CB;
+                    gg_all.first[gg_all.n] = first;
+                    gg_all.ntok[gg_all.n] = t - first;
+                    ++gg_all.n;
+                }
+                if (fits && gg_all.n > 0) {
+                    gdn_all_batched = gdn_commit_layers_groups(
+                        gg_all, (int64_t) gdn_floats,
+                        (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size,
+                        qkv_L_ + (size_t) gdn0 * MT * C, MT * C,
+                        h_L_ + (size_t) gdn0 * MT * C, MT * C,
+                        gate_L_ + (size_t) gdn0 * MT * HV, beta_L_ + (size_t) gdn0 * MT * HV, MT * HV,
+                        (int) C, (int) g.ssm_k_heads, (int) HV, (int) n_gdn, cs_);
+                }
+            }
+        }
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
             if (!is_qsa_layer(g, l)) {
+                if (gdn_all_batched) { ++gdn_index; continue; }
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
                 // STRATA_BATCH_GDN_GROUPS=1: one-row groups (no --batch-mtp proposals) commit their recurrence
@@ -6318,6 +6371,91 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
         }
     ms_commit += ms_since(t0);
     return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
+}
+
+bool Verifier::commit_slot_prefixes_launch(const int* keep, std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) keep;
+    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    return true;
+#endif
+    const OnDevice on_device(device_);
+    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    if (batch_commit_pending_) {
+        const cudaError_t pe = cudaStreamSynchronize(cs_);
+        batch_commit_pending_ = false;
+        if (pe != cudaSuccess) { err = std::string("verify: pending batch commit sync: ") + cudaGetErrorString(pe); return false; }
+    }
+    const int S = last_t_;
+    const Clock::time_point t0 = Clock::now();
+    const int64_t CB = 2 + max_t_;
+    for (int t = 0; t < S;) {
+        const int first = t;
+        while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+        const int n = keep[last_rows_[first]];
+        if (n < 1 || n > t - first) {
+            err = "verify: accepted prefix is outside its slot group";
+            return false;
+        }
+        int32_t* c = h_commitb_ + (size_t) last_rows_[first] * CB;
+        c[0] = n;
+        c[1] = n - 1;
+        for (int j = 0; j < max_t_; ++j)
+            c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!batch_self_commits(last_rows_, S)) {
+        const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
+        if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
+        batch_commit_pending_ = true;
+        (void) cudaStreamQuery(cs_);
+    }
+    ms_commit += ms_since(t0);
+    if (next_ != nullptr && !next_->commit_slot_prefixes_launch(keep, err)) {
+        if (batch_commit_pending_) {
+            (void) cudaStreamSynchronize(cs_);
+            batch_commit_pending_ = false;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool Verifier::commit_slot_prefixes_wait(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    return true;
+#endif
+    const OnDevice on_device(device_);
+    bool ok = true;
+    const Clock::time_point t0 = Clock::now();
+    if (batch_commit_pending_) {
+        const cudaError_t se = cudaStreamSynchronize(cs_);
+        batch_commit_pending_ = false;
+        if (se != cudaSuccess) {
+            err = std::string("verify: batch commit: ") + cudaGetErrorString(se);
+            ok = false;
+        }
+    }
+    if (ok && ple_stage()) {
+        const int S = last_t_;
+        const int64_t CB = 2 + max_t_;
+        for (int t = 0; t < S;) {
+            const int first = t;
+            while (t < S && last_rows_[t] == last_rows_[first]) ++t;
+            const int n = h_commitb_[(size_t) last_rows_[first] * CB];
+            SessionState& sx = *slots_[(size_t) last_rows_[first]];
+            for (int u = first; u < first + n; ++u) {
+                sx.ple_prev[0] = sx.ple_prev[1];
+                sx.ple_prev[1] = last_tokens_[u];
+            }
+        }
+    }
+    ms_commit += ms_since(t0);
+    if (next_ != nullptr) {
+        std::string nerr;
+        if (!next_->commit_slot_prefixes_wait(ok ? err : nerr)) ok = false;
+    }
+    return ok;
 }
 
 bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) {

@@ -5783,6 +5783,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan);
+    // When the active window actually runs the device-hits graph (copy_rows_from_mapped[_after] with dec_batch),
+    // the GPU already zeroes local VRAM hit rows (kind == 0). Keep `gpu_zeroes_hits` unchanged for `can_peer_signal`.
+    const bool dev_hits_zeroes_local = (d.plan != nullptr && d.plan->device_hits_only && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch);
     bool any_cpu = false;
     bool any_tail = false;
     for (int64_t i = 0; i < n; ++i) {
@@ -5911,7 +5914,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;
                 // dec_batch: copy_rows_from_mapped_kernel already zeroes kind 0/1 rows on the GPU
                 if (!((kind[i] == 2 && d.peer != nullptr && d.peer->launched_direct()) ||
-                      (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1))))
+                      (gpu_zeroes_hits && (kind[i] == 0 || kind[i] == 1)) ||
+                      (dev_hits_zeroes_local && kind[i] == 0)))
                     std::memset(row, 0, (size_t) H * sizeof(float));
                 continue;
             }
